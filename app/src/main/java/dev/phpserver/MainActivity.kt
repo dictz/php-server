@@ -22,7 +22,6 @@ import java.io.File
 class MainActivity : AppCompatActivity() {
 
     private var waitingForStorage = false
-    private var waitingForBattery = false
     private var receiverRegistered = false
 
     private val notificationPermissionLauncher = registerForActivityResult(
@@ -35,15 +34,22 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.OpenDocumentTree()
     ) { treeUri ->
         if (treeUri != null) {
+            runCatching {
+                contentResolver.takePersistableUriPermission(
+                    treeUri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
+            }
             val resolved = resolveTreeUriToPath(treeUri)
             if (!resolved.isNullOrBlank() && File(resolved).isDirectory) {
                 PhpServerService.saveRootPath(this, resolved)
-                checkBatteryAndStart(resolved)
+                requestBatteryExemptionIfNeeded()
+                startPhpService(resolved)
             } else {
-                showToastAndFinish("Failed to resolve selected folder path")
+                showToastAndFinish("Failed to resolve folder: $treeUri")
             }
         } else {
-            showToastAndFinish("Folder selection is required to start PHP Server")
+            showToastAndFinish("Folder selection is required")
         }
     }
 
@@ -112,14 +118,6 @@ class MainActivity : AppCompatActivity() {
                 checkFolderAndProceed()
             } else {
                 showToastAndFinish("Storage permission is required")
-            }
-            return
-        }
-        if (waitingForBattery) {
-            waitingForBattery = false
-            val saved = PhpServerService.getSavedRootPath(this)
-            if (!saved.isNullOrBlank() && File(saved).isDirectory) {
-                startPhpService(saved)
             }
         }
     }
@@ -207,29 +205,25 @@ class MainActivity : AppCompatActivity() {
         if (saved.isNullOrBlank() || !File(saved).isDirectory) {
             folderPickerLauncher.launch(null)
         } else {
-            checkBatteryAndStart(saved)
+            requestBatteryExemptionIfNeeded()
+            startPhpService(saved)
         }
     }
 
-    private fun checkBatteryAndStart(rootPath: String) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
-            if (pm != null && !pm.isIgnoringBatteryOptimizations(packageName)) {
-                waitingForBattery = true
-                runCatching {
-                    startActivity(
-                        Intent(
-                            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                            Uri.parse("package:$packageName")
-                        )
-                    )
-                    return
-                }.onFailure {
-                    waitingForBattery = false
+    private fun requestBatteryExemptionIfNeeded() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+        if (pm.isIgnoringBatteryOptimizations(packageName)) return
+        runCatching {
+            startActivity(
+                Intent(
+                    Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    Uri.parse("package:$packageName")
+                ).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
-            }
+            )
         }
-        startPhpService(rootPath)
     }
 
     private fun startPhpService(rootPath: String) {
