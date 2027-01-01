@@ -9,6 +9,8 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
@@ -50,10 +52,12 @@ class PhpServerService : Service() {
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
+        registerNetworkWatcher()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -81,9 +85,17 @@ class PhpServerService : Service() {
             ACTION_START, null -> {
                 val root = intent?.getStringExtra(EXTRA_ROOT_DIR) ?: getSavedRootPath(this)
                 if (root.isNullOrBlank() || !File(root).isDirectory) {
+                    startingFlag.set(false)
                     showToast("Project folder not found")
                     stopSelf()
                     return START_NOT_STICKY
+                }
+                if (runningFlag.get() && activeRootPath == root && currentPort > 0) {
+                    broadcastReady(currentPort, alreadyRunning = true)
+                    return START_STICKY
+                }
+                if (!startingFlag.compareAndSet(false, true) && !runningFlag.get()) {
+                    return START_STICKY
                 }
                 saveRootPath(this, root)
                 isStopping.set(false)
@@ -98,10 +110,12 @@ class PhpServerService : Service() {
 
     override fun onDestroy() {
         isStopping.set(true)
+        unregisterNetworkWatcher()
         stopPhpProcess()
         releaseLocks()
         currentPort = 0
         runningFlag.set(false)
+        startingFlag.set(false)
         worker.shutdownNow()
         super.onDestroy()
     }
@@ -115,14 +129,19 @@ class PhpServerService : Service() {
 
         val existing = phpProcess
         if (existing != null && existing.isAlive && activeRootPath == rootPath && currentPort > 0) {
+            startingFlag.set(false)
             runningFlag.set(true)
+            refreshLanUrl()
             updateNotification()
             broadcastReady(currentPort, alreadyRunning = true)
             return
         }
 
         stopPhpProcess()
-        if (isStopping.get()) return
+        if (isStopping.get()) {
+            startingFlag.set(false)
+            return
+        }
 
         activeRootPath = rootPath
         val tmpDir = File(cacheDir, "php_tmp").apply { mkdirs() }
@@ -181,9 +200,9 @@ class PhpServerService : Service() {
             return
         }
 
+        startingFlag.set(false)
         runningFlag.set(true)
-        val lanIp = findLanIpv4()
-        lastLanUrl = if (!lanIp.isNullOrBlank()) "http://$lanIp:$chosenPort" else null
+        refreshLanUrl()
 
         updateNotification()
         broadcastReady(chosenPort, alreadyRunning = false)
@@ -194,6 +213,8 @@ class PhpServerService : Service() {
         val iniFile = File(tmpDir, "php.ini")
         val caBundle = extractCaBundle(tmpDir)
         val content = buildString {
+            appendLine("upload_max_filesize = 64M")
+            appendLine("post_max_size = 65M")
             appendLine("sys_temp_dir = \"${tmpDir.absolutePath}\"")
             appendLine("upload_tmp_dir = \"${tmpDir.absolutePath}\"")
             appendLine("session.save_path = \"${tmpDir.absolutePath}\"")
@@ -343,6 +364,12 @@ class PhpServerService : Service() {
         }.getOrDefault(startPort)
     }
 
+    private fun refreshLanUrl() {
+        val port = currentPort
+        val lanIp = if (port > 0) findLanIpv4() else null
+        lastLanUrl = if (!lanIp.isNullOrBlank() && port > 0) "http://$lanIp:$port" else null
+    }
+
     private fun findLanIpv4(): String? {
         return runCatching {
             val interfaces = NetworkInterface.getNetworkInterfaces() ?: return null
@@ -360,6 +387,43 @@ class PhpServerService : Service() {
             }
             null
         }.getOrNull()
+    }
+
+    private fun registerNetworkWatcher() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                onNetworkChanged()
+            }
+
+            override fun onLost(network: Network) {
+                onNetworkChanged()
+            }
+        }
+        runCatching {
+            cm.registerDefaultNetworkCallback(cb)
+            networkCallback = cb
+        }
+    }
+
+    private fun unregisterNetworkWatcher() {
+        val cb = networkCallback ?: return
+        networkCallback = null
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        runCatching { cm.unregisterNetworkCallback(cb) }
+    }
+
+    private fun onNetworkChanged() {
+        if (isStopping.get() || !runningFlag.get()) return
+        mainHandler.postDelayed({
+            if (isStopping.get() || !runningFlag.get()) return@postDelayed
+            val prev = lastLanUrl
+            refreshLanUrl()
+            if (prev != lastLanUrl) {
+                updateNotification()
+            }
+        }, 800L)
     }
 
     private fun stopPhpProcess() {
@@ -460,7 +524,8 @@ class PhpServerService : Service() {
     }
 
     private fun copyLanUrlToClipboard() {
-        val lanUrl = lastLanUrl ?: findLanIpv4()?.let { "http://$it:$currentPort" }
+        refreshLanUrl()
+        val lanUrl = lastLanUrl
         if (lanUrl.isNullOrBlank()) {
             showToast("LAN IP address is unavailable")
             return
@@ -483,6 +548,7 @@ class PhpServerService : Service() {
     private fun shutdownAndExit() {
         isStopping.set(true)
         runningFlag.set(false)
+        startingFlag.set(false)
         stopPhpProcess()
         releaseLocks()
         currentPort = 0
@@ -504,6 +570,7 @@ class PhpServerService : Service() {
     }
 
     private fun handleError(message: String) {
+        startingFlag.set(false)
         runningFlag.set(false)
         val shortLine = message.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }
             ?: "Server error"
@@ -632,11 +699,12 @@ class PhpServerService : Service() {
         private const val KEY_ROOT_PATH = "root_path"
 
         private val runningFlag = AtomicBoolean(false)
+        private val startingFlag = AtomicBoolean(false)
 
         @Volatile
         private var currentPort: Int = 0
 
-        fun isServerRunning(): Boolean = runningFlag.get()
+        fun isServerRunningOrStarting(): Boolean = runningFlag.get() || startingFlag.get()
 
         fun getActivePort(): Int = currentPort
 
