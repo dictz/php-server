@@ -22,6 +22,8 @@ import java.io.File
 class MainActivity : AppCompatActivity() {
 
     private var waitingForStorage = false
+    private var waitingForBattery = false
+    private var pendingRootPath: String? = null
     private var receiverRegistered = false
 
     private val notificationPermissionLauncher = registerForActivityResult(
@@ -43,8 +45,7 @@ class MainActivity : AppCompatActivity() {
             val resolved = resolveTreeUriToPath(treeUri)
             if (!resolved.isNullOrBlank() && File(resolved).isDirectory) {
                 PhpServerService.saveRootPath(this, resolved)
-                requestBatteryExemptionIfNeeded()
-                startPhpService(resolved)
+                checkBatteryAndStart(resolved)
             } else {
                 showToastAndFinish("Failed to resolve folder: $treeUri")
             }
@@ -87,12 +88,12 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        if (PhpServerService.isServerRunning()) {
+        if (PhpServerService.isServerRunningOrStarting()) {
             val port = PhpServerService.getActivePort()
             val msg = if (port > 0) {
                 "PHP Server is already running on port $port"
             } else {
-                "PHP Server is already running"
+                "PHP Server is starting..."
             }
             showToastAndFinish(msg)
             return
@@ -118,6 +119,17 @@ class MainActivity : AppCompatActivity() {
                 checkFolderAndProceed()
             } else {
                 showToastAndFinish("Storage permission is required")
+            }
+            return
+        }
+        if (waitingForBattery) {
+            waitingForBattery = false
+            val root = pendingRootPath ?: PhpServerService.getSavedRootPath(this)
+            pendingRootPath = null
+            if (!root.isNullOrBlank() && File(root).isDirectory) {
+                startPhpService(root)
+            } else {
+                showToastAndFinish("Project folder not found")
             }
         }
     }
@@ -205,25 +217,31 @@ class MainActivity : AppCompatActivity() {
         if (saved.isNullOrBlank() || !File(saved).isDirectory) {
             folderPickerLauncher.launch(null)
         } else {
-            requestBatteryExemptionIfNeeded()
-            startPhpService(saved)
+            checkBatteryAndStart(saved)
         }
     }
 
-    private fun requestBatteryExemptionIfNeeded() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
-        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
-        if (pm.isIgnoringBatteryOptimizations(packageName)) return
-        runCatching {
-            startActivity(
-                Intent(
-                    Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                    Uri.parse("package:$packageName")
-                ).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-            )
+    private fun checkBatteryAndStart(rootPath: String) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            if (pm != null && !pm.isIgnoringBatteryOptimizations(packageName)) {
+                waitingForBattery = true
+                pendingRootPath = rootPath
+                val started = runCatching {
+                    startActivity(
+                        Intent(
+                            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                            Uri.parse("package:$packageName")
+                        )
+                    )
+                    true
+                }.getOrDefault(false)
+                if (started) return
+                waitingForBattery = false
+                pendingRootPath = null
+            }
         }
+        startPhpService(rootPath)
     }
 
     private fun startPhpService(rootPath: String) {
