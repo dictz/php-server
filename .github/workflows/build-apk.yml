@@ -1,0 +1,100 @@
+name: Build APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download native Android PHP bundle from php-arm64 release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p app/src/main/jniLibs/arm64-v8a
+          if gh release download php-arm64 --pattern "php-arm64-libs.tar.gz" --dir /tmp --clobber; then
+            tar -xzf /tmp/php-arm64-libs.tar.gz -C app/src/main/jniLibs/arm64-v8a
+            rm -f /tmp/php-arm64-libs.tar.gz
+          else
+            gh release download php-arm64 --pattern "libphp.so" --dir app/src/main/jniLibs/arm64-v8a --clobber
+          fi
+          chmod +x app/src/main/jniLibs/arm64-v8a/libphp.so
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Ensure Android SDK and licenses
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
+          SDKMANAGER="$(command -v sdkmanager || find "${SDK_ROOT}" -name sdkmanager -type f 2>/dev/null | head -n 1)"
+          yes | "${SDKMANAGER}" --sdk_root="${SDK_ROOT}" --licenses >/dev/null 2>&1 || true
+          "${SDKMANAGER}" --sdk_root="${SDK_ROOT}" "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Build debug APK
+        run: gradle assembleDebug --stacktrace
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: php-server-apk
+          path: app/build/outputs/apk/debug/*.apk
+
+      - name: Clean old releases/tags and publish new release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          APK_FILE=$(find app/build/outputs/apk/debug -type f -name "*.apk" | head -n 1)
+          if [ -z "${APK_FILE}" ]; then
+            echo "APK file not found!"
+            exit 1
+          fi
+
+          TARGET_NAME="php-server.apk"
+          cp "${APK_FILE}" "/tmp/${TARGET_NAME}"
+
+          # Delete all previous releases except php-arm64
+          OLD_RELEASES=$(gh release list --repo "${GH_REPO}" --limit 100 --json tagName -q '.[].tagName | select(. != "php-arm64")')
+          for rel in ${OLD_RELEASES}; do
+            echo "Deleting old release: ${rel}"
+            gh release delete "${rel}" --repo "${GH_REPO}" --yes || true
+          done
+
+          # Delete all previous tags except php-arm64
+          git fetch --tags --prune
+          for tag in $(git tag -l); do
+            if [ "${tag}" != "php-arm64" ]; then
+              echo "Deleting old tag: ${tag}"
+              git push origin ":refs/tags/${tag}" || true
+              git tag -d "${tag}" || true
+            fi
+          done
+
+          NEW_TAG="v1.0.${{ github.run_number }}"
+          git tag "${NEW_TAG}" "${GITHUB_SHA}"
+          git push origin "${NEW_TAG}"
+
+          NOTES="PHP Server debug APK build (run #${{ github.run_number }}, commit ${GITHUB_SHA::7})."
+          gh release create "${NEW_TAG}" "/tmp/${TARGET_NAME}" \
+            --repo "${GH_REPO}" \
+            --target "${GITHUB_SHA}" \
+            --title "PHP Server (${NEW_TAG})" \
+            --notes "${NOTES}"
